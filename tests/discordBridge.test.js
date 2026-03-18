@@ -403,6 +403,377 @@ test("WhatsApp sender platform suffix appends to mirrored Discord messages", asy
 	}
 });
 
+test("WhatsApp replies use native Discord reply metadata when the quoted message is mapped", async () => {
+	const originalDiscordUtils = {
+		getGuild: utils.discord.getGuild,
+		getControlChannel: utils.discord.getControlChannel,
+		getOrCreateChannel: utils.discord.getOrCreateChannel,
+		safeWebhookSend: utils.discord.safeWebhookSend,
+	};
+	const originalSettings = {
+		Token: state.settings.Token,
+		GuildID: state.settings.GuildID,
+		oneWay: state.settings.oneWay,
+	};
+	const originalLastMessages = state.lastMessages;
+	const originalDcClient = state.dcClient;
+	const originalWaClient = state.waClient;
+	const originalProfilePicsCache = { ...utils.whatsapp._profilePicsCache };
+
+	try {
+		state.settings.Token = "TEST_TOKEN";
+		state.settings.GuildID = "guild";
+		state.settings.oneWay = 0b11;
+		state.lastMessages = {
+			"wa-source": "dc-quoted",
+			"dc-quoted": "wa-source",
+		};
+		state.waClient = {
+			profilePictureUrl: async (jid) =>
+				jid === "alice@s.whatsapp.net"
+					? "https://example.com/alice.png"
+					: null,
+		};
+		utils.whatsapp._profilePicsCache = {};
+
+		utils.discord.getGuild = async () => ({
+			commands: { set: async () => {} },
+		});
+		utils.discord.getControlChannel = async () => ({ send: async () => {} });
+		utils.discord.getOrCreateChannel = async () => ({
+			id: "hook-1",
+			token: "token",
+			channel: { type: "GUILD_TEXT" },
+			channelId: "target-channel",
+		});
+
+		const sent = [];
+		utils.discord.safeWebhookSend = async (_webhook, args) => {
+			sent.push(args);
+			return {
+				id: `dc-${sent.length}`,
+				channel: { type: "GUILD_TEXT" },
+				channelId: "target-channel",
+				guildId: "guild",
+				url: `https://discord.com/channels/guild/target-channel/dc-${sent.length}`,
+			};
+		};
+
+		class FakeDiscordClient extends EventEmitter {
+			constructor() {
+				super();
+				this.user = { id: "bot-1" };
+			}
+
+			async login() {
+				queueMicrotask(() => this.emit("ready"));
+				return this;
+			}
+		}
+
+		const fakeClient = new FakeDiscordClient();
+		setClientFactoryOverrides({ createDiscordClient: () => fakeClient });
+		const discordHandler = await importDiscordHandler("wa-reply-embed");
+		state.dcClient = await discordHandler.start();
+
+		fakeClient.emit("whatsappMessage", {
+			id: "wa-reply-1",
+			name: "Tester",
+			content: "reply body",
+			channelJid: "jid@s.whatsapp.net",
+			file: null,
+			quote: {
+				id: "wa-source",
+				name: "Alice",
+				content: "source body",
+				sourceJid: "alice@s.whatsapp.net",
+			},
+			profilePic: null,
+			isGroup: false,
+			isForwarded: false,
+			isEdit: false,
+		});
+		await delay(0);
+
+		assert.equal(sent.length, 2);
+		assert.equal(sent[0]?.content, null);
+		assert.equal(sent[0]?.reply, undefined);
+		assert.equal(sent[0]?.embeds?.length, 1);
+		assert.deepEqual(sent[0]?.embeds?.[0]?.author, {
+			name: "⤷ Alice replied to:",
+			icon_url: "https://example.com/alice.png",
+		});
+		assert.equal(
+			sent[0]?.embeds?.[0]?.description,
+			"source body\n[*Open original message*](https://discord.com/channels/guild/target-channel/dc-quoted)",
+		);
+		assert.equal(
+			sent[0]?.embeds?.[0]?.url,
+			"https://discord.com/channels/guild/target-channel/dc-quoted",
+		);
+		assert.equal(sent[1]?.content, "reply body");
+		assert.deepEqual(sent[1]?.reply, {
+			messageReference: "dc-1",
+			failIfNotExists: false,
+		});
+		assert.deepEqual(sent[1]?.embeds, []);
+	} finally {
+		utils.discord.getGuild = originalDiscordUtils.getGuild;
+		utils.discord.getControlChannel = originalDiscordUtils.getControlChannel;
+		utils.discord.getOrCreateChannel = originalDiscordUtils.getOrCreateChannel;
+		utils.discord.safeWebhookSend = originalDiscordUtils.safeWebhookSend;
+
+		state.settings.Token = originalSettings.Token;
+		state.settings.GuildID = originalSettings.GuildID;
+		state.settings.oneWay = originalSettings.oneWay;
+		state.lastMessages = originalLastMessages;
+		state.waClient = originalWaClient;
+		utils.whatsapp._profilePicsCache = originalProfilePicsCache;
+
+		state.dcClient = originalDcClient;
+		resetClientFactoryOverrides();
+	}
+});
+
+test("WhatsApp replies fall back to a normal message when the quoted Discord message is unavailable", async () => {
+	const originalDiscordUtils = {
+		getGuild: utils.discord.getGuild,
+		getControlChannel: utils.discord.getControlChannel,
+		getOrCreateChannel: utils.discord.getOrCreateChannel,
+		safeWebhookSend: utils.discord.safeWebhookSend,
+	};
+	const originalSettings = {
+		Token: state.settings.Token,
+		GuildID: state.settings.GuildID,
+		oneWay: state.settings.oneWay,
+	};
+	const originalLastMessages = state.lastMessages;
+	const originalDcClient = state.dcClient;
+	const originalWaClient = state.waClient;
+	const originalProfilePicsCache = { ...utils.whatsapp._profilePicsCache };
+
+	try {
+		state.settings.Token = "TEST_TOKEN";
+		state.settings.GuildID = "guild";
+		state.settings.oneWay = 0b11;
+		state.lastMessages = {};
+		state.waClient = {
+			profilePictureUrl: async () => null,
+		};
+		utils.whatsapp._profilePicsCache = {};
+
+		utils.discord.getGuild = async () => ({
+			commands: { set: async () => {} },
+		});
+		utils.discord.getControlChannel = async () => ({ send: async () => {} });
+		utils.discord.getOrCreateChannel = async () => ({
+			id: "hook-1",
+			token: "token",
+			channel: { type: "GUILD_TEXT" },
+			channelId: "target-channel",
+		});
+
+		const sent = [];
+		utils.discord.safeWebhookSend = async (_webhook, args) => {
+			sent.push(args);
+			return {
+				id: `dc-${sent.length}`,
+				channel: { type: "GUILD_TEXT" },
+				channelId: "target-channel",
+				guildId: "guild",
+				url: `https://discord.com/channels/guild/target-channel/dc-${sent.length}`,
+			};
+		};
+
+		class FakeDiscordClient extends EventEmitter {
+			constructor() {
+				super();
+				this.user = { id: "bot-1" };
+			}
+
+			async login() {
+				queueMicrotask(() => this.emit("ready"));
+				return this;
+			}
+		}
+
+		const fakeClient = new FakeDiscordClient();
+		setClientFactoryOverrides({ createDiscordClient: () => fakeClient });
+		const discordHandler = await importDiscordHandler("wa-reply-image-embed");
+		state.dcClient = await discordHandler.start();
+
+		fakeClient.emit("whatsappMessage", {
+			id: "wa-reply-missing",
+			name: "Tester",
+			content: "reply body",
+			channelJid: "jid@s.whatsapp.net",
+			file: null,
+			quote: {
+				id: "wa-missing",
+				name: "Alice",
+				content: "original image",
+				file: {
+					name: "quoted image.png",
+					attachment: Buffer.from("image"),
+					largeFile: false,
+					msgType: "imageMessage",
+				},
+			},
+			profilePic: null,
+			isGroup: false,
+			isForwarded: false,
+			isEdit: false,
+		});
+		await delay(0);
+
+		assert.equal(sent.length, 2);
+		assert.equal(sent[0]?.content, null);
+		assert.equal(sent[0]?.reply, undefined);
+		assert.equal(sent[0]?.embeds?.length, 1);
+		assert.equal(sent[0]?.embeds?.[0]?.author?.name, "⤷ Alice replied to:");
+		assert.equal(
+			sent[0]?.embeds?.[0]?.image?.url,
+			"attachment://quoted_image.png",
+		);
+		assert.equal(sent[0]?.embeds?.[0]?.url, undefined);
+		assert.equal(sent[0]?.files?.length, 1);
+		assert.equal(sent[0]?.files?.[0]?.name, "quoted_image.png");
+		assert.equal(sent[1]?.content, "reply body");
+		assert.deepEqual(sent[1]?.reply, {
+			messageReference: "dc-1",
+			failIfNotExists: false,
+		});
+		assert.deepEqual(sent[1]?.embeds, []);
+	} finally {
+		utils.discord.getGuild = originalDiscordUtils.getGuild;
+		utils.discord.getControlChannel = originalDiscordUtils.getControlChannel;
+		utils.discord.getOrCreateChannel = originalDiscordUtils.getOrCreateChannel;
+		utils.discord.safeWebhookSend = originalDiscordUtils.safeWebhookSend;
+
+		state.settings.Token = originalSettings.Token;
+		state.settings.GuildID = originalSettings.GuildID;
+		state.settings.oneWay = originalSettings.oneWay;
+		state.lastMessages = originalLastMessages;
+		state.waClient = originalWaClient;
+		utils.whatsapp._profilePicsCache = originalProfilePicsCache;
+
+		state.dcClient = originalDcClient;
+		resetClientFactoryOverrides();
+	}
+});
+
+test("WhatsApp replies can use quote preview mode on Discord", async () => {
+	const originalDiscordUtils = {
+		getGuild: utils.discord.getGuild,
+		getControlChannel: utils.discord.getControlChannel,
+		getOrCreateChannel: utils.discord.getOrCreateChannel,
+		safeWebhookSend: utils.discord.safeWebhookSend,
+	};
+	const originalSettings = {
+		Token: state.settings.Token,
+		GuildID: state.settings.GuildID,
+		oneWay: state.settings.oneWay,
+		ReplyMode: state.settings.ReplyMode,
+	};
+	const originalLastMessages = state.lastMessages;
+	const originalDcClient = state.dcClient;
+
+	try {
+		state.settings.Token = "TEST_TOKEN";
+		state.settings.GuildID = "guild";
+		state.settings.oneWay = 0b11;
+		state.settings.ReplyMode = "quote";
+		state.lastMessages = {
+			"wa-source": "dc-quoted",
+			"dc-quoted": "wa-source",
+		};
+
+		utils.discord.getGuild = async () => ({
+			commands: { set: async () => {} },
+		});
+		utils.discord.getControlChannel = async () => ({ send: async () => {} });
+		utils.discord.getOrCreateChannel = async () => ({
+			id: "hook-1",
+			token: "token",
+			channel: { type: "GUILD_TEXT" },
+			channelId: "target-channel",
+		});
+
+		const sent = [];
+		utils.discord.safeWebhookSend = async (_webhook, args) => {
+			sent.push(args);
+			return {
+				id: `dc-${sent.length}`,
+				channel: { type: "GUILD_TEXT" },
+				channelId: "target-channel",
+				guildId: "guild",
+				url: `https://discord.com/channels/guild/target-channel/dc-${sent.length}`,
+			};
+		};
+
+		class FakeDiscordClient extends EventEmitter {
+			constructor() {
+				super();
+				this.user = { id: "bot-1" };
+			}
+
+			async login() {
+				queueMicrotask(() => this.emit("ready"));
+				return this;
+			}
+		}
+
+		const fakeClient = new FakeDiscordClient();
+		setClientFactoryOverrides({ createDiscordClient: () => fakeClient });
+		const discordHandler = await importDiscordHandler("wa-reply-quote-mode");
+		state.dcClient = await discordHandler.start();
+
+		fakeClient.emit("whatsappMessage", {
+			id: "wa-reply-quote-mode",
+			name: "Tester",
+			content: "reply body",
+			channelJid: "jid@s.whatsapp.net",
+			file: null,
+			quote: {
+				id: "wa-source",
+				name: "Alice",
+				content: "source line",
+			},
+			profilePic: null,
+			isGroup: false,
+			isForwarded: false,
+			isEdit: false,
+		});
+		await delay(0);
+
+		assert.equal(sent.length, 2);
+		assert.equal(
+			sent[0]?.content,
+			"> Alice replied to:\n> source line\nhttps://discord.com/channels/guild/target-channel/dc-quoted",
+		);
+		assert.deepEqual(sent[0]?.embeds, []);
+		assert.equal(sent[1]?.content, "reply body");
+		assert.deepEqual(sent[1]?.reply, {
+			messageReference: "dc-1",
+			failIfNotExists: false,
+		});
+	} finally {
+		utils.discord.getGuild = originalDiscordUtils.getGuild;
+		utils.discord.getControlChannel = originalDiscordUtils.getControlChannel;
+		utils.discord.getOrCreateChannel = originalDiscordUtils.getOrCreateChannel;
+		utils.discord.safeWebhookSend = originalDiscordUtils.safeWebhookSend;
+
+		state.settings.Token = originalSettings.Token;
+		state.settings.GuildID = originalSettings.GuildID;
+		state.settings.oneWay = originalSettings.oneWay;
+		state.settings.ReplyMode = originalSettings.ReplyMode;
+		state.lastMessages = originalLastMessages;
+
+		state.dcClient = originalDcClient;
+		resetClientFactoryOverrides();
+	}
+});
+
 test("Discord messageDelete emits discordDelete for bridged messages", async () => {
 	const originalDiscordUtils = {
 		getGuild: utils.discord.getGuild,

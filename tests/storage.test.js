@@ -66,6 +66,7 @@ test("parseSettings merges defaults when older settings are missing keys", async
 		assert.equal(settings.Token, "TOK");
 		assert.equal(settings.DownloadDir, "./downloads");
 		assert.equal(settings.DiscordEmbedsToWhatsApp, false);
+		assert.equal(settings.ReplyMode, "embed");
 		assert.equal(settings.redirectAnnouncementWebhooks, false);
 		assert.equal(settings.LocalDownloads, false);
 		assert.equal(settings.NewsletterMediaUrlFallback, false);

@@ -32,6 +32,12 @@ Respect transport constraints when emitting output:
 - 2000-character message limit
 - use `utils.discord.partitionText(...)` for long responses
 - respect file-size gating (for example `DiscordFileSizeLimit`)
+- WhatsApp replies mirrored into Discord should prefer native Discord reply
+  references when the quoted message is still mapped locally, include a
+  Discord jump link fallback to the quoted message when available, and preserve
+  a compact reply embed with quoted sender metadata/icon for richer previews.
+  When both are emitted, send the preview embed first and the mirrored message
+  as a reply to that preview so the layout reads top-to-bottom.
 
 ## Routing gates
 

@@ -104,6 +104,120 @@ const allowsWhatsAppToDiscord = () =>
 	oneWayAllowsWhatsAppToDiscord(state.settings.oneWay);
 const allowsDiscordToWhatsApp = () =>
 	oneWayAllowsDiscordToWhatsApp(state.settings.oneWay);
+const DISCORD_EMBED_AUTHOR_LIMIT = 256;
+const DISCORD_EMBED_DESCRIPTION_LIMIT = 4096;
+
+const truncateDiscordEmbedText = (value, limit) => {
+	if (typeof value !== "string") return "";
+	const normalized = value.trim();
+	if (!normalized) return "";
+	return normalized.length > limit
+		? `${normalized.slice(0, Math.max(0, limit - 3))}...`
+		: normalized;
+};
+
+const escapeDiscordEmbedAttachmentName = (value) =>
+	String(value || "attachment")
+		.trim()
+		.replace(/[^\w.-]/g, "_");
+
+const isQuoteImageLike = (quoteFile = {}) => {
+	const msgType = String(quoteFile?.msgType || "");
+	if (msgType === "imageMessage" || msgType === "stickerMessage") {
+		return true;
+	}
+	const fileName = String(quoteFile?.name || "").toLowerCase();
+	return /\.(png|jpe?g|gif|webp|bmp|avif|heic|heif|tiff?)$/i.test(fileName);
+};
+
+const resolveQuotedAuthorAvatarUrl = async (quote = {}) => {
+	const sourceJid = utils.whatsapp.formatJid(quote?.sourceJid);
+	if (!sourceJid) return null;
+	const cached = utils.whatsapp._profilePicsCache?.[sourceJid];
+	if (cached !== undefined) return cached;
+	try {
+		const profilePic = await state.waClient?.profilePictureUrl?.(
+			sourceJid,
+			"preview",
+		);
+		if (utils.whatsapp._profilePicsCache) {
+			utils.whatsapp._profilePicsCache[sourceJid] = profilePic || null;
+		}
+		return profilePic || null;
+	} catch {
+		if (utils.whatsapp._profilePicsCache) {
+			utils.whatsapp._profilePicsCache[sourceJid] = null;
+		}
+		return null;
+	}
+};
+
+const buildQuotedMessageQuotePreview = (quote = {}, { jumpUrl = null } = {}) => {
+	if (!quote || typeof quote !== "object") return "";
+	const lines = [];
+	const author = String(quote?.name || "Original message").trim() || "Original message";
+	lines.push(`> ${author} replied to:`);
+	const quoteBody = utils.discord.convertWhatsappFormatting(quote?.content || "")
+		.trim();
+	if (quoteBody) {
+		for (const line of quoteBody.split("\n")) {
+			lines.push(`> ${line || " "}`);
+		}
+	} else if (quote?.file) {
+		lines.push("> [attachment]");
+	} else {
+		lines.push("> *(No text content)*");
+	}
+	if (jumpUrl) {
+		lines.push(jumpUrl);
+	}
+	return lines.join("\n").trim();
+};
+
+const buildQuotedMessageEmbed = async (quote = {}, { jumpUrl = null } = {}) => {
+	if (!quote || typeof quote !== "object") return null;
+	const embed = {
+		author: {
+			name: "⤷ " + truncateDiscordEmbedText(
+				quote?.name || "Original message",
+				DISCORD_EMBED_AUTHOR_LIMIT,
+			) + " replied to:",
+		},
+	};
+	const authorIconUrl = await resolveQuotedAuthorAvatarUrl(quote);
+	if (authorIconUrl) {
+		embed.author.icon_url = authorIconUrl;
+	}
+	const description = truncateDiscordEmbedText(
+		utils.discord.convertWhatsappFormatting(quote?.content || "") ||
+			(quote?.file ? "" : "*(No text content)*"),
+		DISCORD_EMBED_DESCRIPTION_LIMIT,
+	);
+	if (description) {
+		embed.description = description;
+	}
+	if (jumpUrl) {
+		embed.url = jumpUrl;
+		embed.description += `\n[*Open original message*](${jumpUrl})`;
+	}
+
+	const quoteFile = quote?.file;
+	if (!quoteFile || quoteFile === -1 || quoteFile.largeFile) {
+		return { embed, reservedFiles: [] };
+	}
+	if (!isQuoteImageLike(quoteFile)) {
+		return { embed, reservedFiles: [] };
+	}
+
+	const safeName = escapeDiscordEmbedAttachmentName(
+		quoteFile.name || "quoted-image",
+	);
+	embed.image = { url: `attachment://${safeName}` };
+	return {
+		embed,
+		reservedFiles: [{ ...quoteFile, name: safeName }],
+	};
+};
 
 const resolveDiscordMessageIdForWhatsAppId = (whatsAppMessageId) => {
 	const normalizedWaMessageId = normalizeBridgeMessageId(whatsAppMessageId);
@@ -128,6 +242,16 @@ const resolveDiscordMessageIdForWhatsAppId = (whatsAppMessageId) => {
 		)
 			continue;
 		return candidate;
+	}
+
+	const cached = getCachedQuotedWhatsAppMessageLocation(normalizedWaMessageId);
+	const cachedDiscordId = normalizeBridgeMessageId(cached?.discordId);
+	if (
+		cachedDiscordId &&
+		cachedDiscordId !== normalizedWaMessageId &&
+		cachedDiscordId !== "true"
+	) {
+		return cachedDiscordId;
 	}
 
 	return null;
@@ -754,6 +878,28 @@ const resolveForwardSourceFromQuote = async (message) => {
 	return null;
 };
 
+const resolveReplyTargetFromQuote = async (message) => {
+	const quotedWaId = normalizeBridgeMessageId(message?.quote?.id);
+	const messageId = quotedWaId
+		? resolveDiscordMessageIdForWhatsAppId(quotedWaId)
+		: null;
+	const quoteSource = await resolveForwardSourceFromQuote(message);
+	const url =
+		quoteSource?.url ||
+		(messageId
+			? buildDiscordMessageUrl({
+					guildId: state.settings.GuildID || null,
+					channelId: quoteSource?.channelId || message?.channel?.id || null,
+					messageId,
+				})
+			: null);
+	return {
+		messageId: messageId || null,
+		channelId: quoteSource?.channelId || null,
+		url: url || null,
+	};
+};
+
 class CommandResponder {
 	constructor({ interaction, channel }) {
 		this.interaction = interaction;
@@ -876,6 +1022,10 @@ const sendWhatsappMessage = async (
 	let msgContent = "";
 	const files = [];
 	const largeFiles = [];
+	let replyEmbeds = [];
+	let replyReservedFiles = [];
+	let replyQuotePreview = "";
+	let previewReply = undefined;
 	let components = [];
 	const webhook = await utils.discord.getOrCreateChannel(message.channelJid);
 	const avatarURL = message.profilePic || DEFAULT_AVATAR_URL;
@@ -891,12 +1041,32 @@ const sendWhatsappMessage = async (
 		? { parse: [], users: mentionIds }
 		: undefined;
 	const content = utils.discord.convertWhatsappFormatting(message.content);
-	const quoteContent = message.quote
-		? utils.discord.convertWhatsappFormatting(message.quote.content)
-		: null;
 	const forwardedSource = message.isForwarded
 		? await resolveForwardSourceFromQuote(message)
 		: null;
+	const replyTarget =
+		!message.isForwarded && message.quote
+			? await resolveReplyTargetFromQuote(message)
+			: null;
+	const replyMessageId = replyTarget?.messageId || null;
+	const reply =
+		replyMessageId != null
+			? { messageReference: replyMessageId, failIfNotExists: false }
+			: undefined;
+	const replyUrl =
+		replyTarget?.url ||
+		(replyMessageId
+			? buildDiscordMessageUrl({
+					guildId: state.settings.GuildID || null,
+					channelId:
+						replyTarget?.channelId ||
+						webhook.channelId ||
+						resolveChannelIdForJid(message.channelJid),
+					messageId: replyMessageId,
+				})
+			: null);
+	const replyMode =
+		state.settings.ReplyMode === "quote" ? "quote" : "embed";
 
 	if (message.isGroup && state.settings.WAGroupPrefix) {
 		msgContent += `[${message.name}] `;
@@ -916,38 +1086,20 @@ const sendWhatsappMessage = async (
 		}
 		msgContent += lines.join("\n");
 	} else if (message.quote) {
-		const lines = [];
-
-		const qContentRaw = quoteContent ?? "";
-		const qContent = qContentRaw ? qContentRaw.split("\n").join("\n> ") : "";
-		if (message.quote.name || qContent) {
-			let quoteLine = "> ";
-			if (message.quote.name) {
-				quoteLine += message.quote.name;
-				quoteLine += qContent ? ": " : ":";
-			}
-			if (qContent) {
-				quoteLine += qContent;
-			}
-			lines.push(quoteLine.trimEnd());
+		if (replyMode === "quote") {
+			replyQuotePreview = buildQuotedMessageQuotePreview(message.quote, {
+				jumpUrl: replyUrl,
+			});
+		} else {
+			const replyEmbedData = await buildQuotedMessageEmbed(message.quote, {
+				jumpUrl: replyUrl,
+			});
+			replyEmbeds = replyEmbedData?.embed ? [replyEmbedData.embed] : [];
+			replyReservedFiles = Array.isArray(replyEmbedData?.reservedFiles)
+				? replyEmbedData.reservedFiles
+				: [];
 		}
-
-		let segment = lines.join("\n");
-		if (content) {
-			segment += (segment ? "\n" : "") + content;
-		}
-		msgContent += segment || content || "";
-
-		if (message.quote.file) {
-			if (message.quote.file.largeFile && state.settings.LocalDownloads) {
-				largeFiles.push(message.quote.file);
-			} else if (message.quote.file === -1 && !state.settings.LocalDownloads) {
-				msgContent +=
-					"WA2DC Attention: Received a file, but it's over Discord's upload limit. Check WhatsApp on your phone or enable local downloads.";
-			} else {
-				files.push(message.quote.file);
-			}
-		}
+		msgContent += content || "";
 	} else {
 		msgContent += content;
 	}
@@ -1010,6 +1162,34 @@ const sendWhatsappMessage = async (
 		msgContent = normalization.text;
 	}
 
+	if (
+		!message.isEdit &&
+		(replyQuotePreview || replyEmbeds.length || replyReservedFiles.length)
+	) {
+		const previewMessage = await utils.discord.safeWebhookSend(
+			webhook,
+			{
+				content: replyQuotePreview || null,
+				username: message.name,
+				avatarURL,
+				allowedMentions,
+				embeds: replyEmbeds,
+				files: replyReservedFiles,
+			},
+			message.channelJid,
+		);
+		cacheDiscordMessageLocation(previewMessage, webhook.channelId);
+		const previewMessageId = normalizeBridgeMessageId(previewMessage?.id);
+		if (previewMessageId) {
+			previewReply = {
+				messageReference: previewMessageId,
+				failIfNotExists: false,
+			};
+		}
+		replyEmbeds = [];
+		replyReservedFiles = [];
+	}
+
 	if (message.isEdit) {
 		const dcMessageId = state.lastMessages[message.id];
 		if (dcMessageId) {
@@ -1017,7 +1197,12 @@ const sendWhatsappMessage = async (
 				await utils.discord.safeWebhookEdit(
 					webhook,
 					dcMessageId,
-					{ content: msgContent || null, components, allowedMentions },
+					{
+						content: msgContent || null,
+						components,
+						allowedMentions,
+						embeds: replyEmbeds,
+					},
 					message.channelJid,
 				);
 				return;
@@ -1034,6 +1219,8 @@ const sendWhatsappMessage = async (
 				avatarURL,
 				components,
 				allowedMentions,
+				embeds: replyEmbeds,
+				reply: previewReply || reply,
 			},
 			message.channelJid,
 		);
@@ -1068,7 +1255,9 @@ const sendWhatsappMessage = async (
 			return chunks;
 		};
 
-		const fileChunks = chunkArray(files, 10);
+		const reservedFileCount = replyReservedFiles.length;
+		const maxRegularFilesPerMessage = Math.max(1, 10 - reservedFileCount);
+		const fileChunks = chunkArray(files, maxRegularFilesPerMessage);
 		const normalizedMessageIds = [
 			...new Set(
 				(messageIds.length ? messageIds : [message.id])
@@ -1082,13 +1271,20 @@ const sendWhatsappMessage = async (
 
 		let lastDcMessage;
 		for (let i = 0; i < fileChunks.length; i += 1) {
+			const isFinalChunk = i === fileChunks.length - 1;
 			const sendArgs = {
 				content: i === 0 ? msgContent.shift() || null : null,
 				username: message.name,
-				files: fileChunks[i],
+				files: isFinalChunk
+					? [...fileChunks[i], ...replyReservedFiles]
+					: fileChunks[i],
 				avatarURL,
 				components,
 				allowedMentions,
+				embeds: isFinalChunk ? replyEmbeds : [],
+				...(i === 0 && (previewReply || reply)
+					? { reply: previewReply || reply }
+					: {}),
 			};
 			lastDcMessage = await utils.discord.safeWebhookSend(
 				webhook,
@@ -4380,6 +4576,30 @@ const commandHandlers = {
 			await ctx.reply(
 				`WhatsApp sender platform suffix is set to ${state.settings.WASenderPlatformSuffix}.`,
 			);
+		},
+	},
+	replymode: {
+		description: "Choose how WhatsApp replies are shown on Discord.",
+		options: [
+			{
+				name: "mode",
+				description: "Reply preview style for WhatsApp messages mirrored to Discord.",
+				type: ApplicationCommandOptionTypes.STRING,
+				required: true,
+				choices: [
+					{ name: "Embed", value: "embed" },
+					{ name: "Quote", value: "quote" },
+				],
+			},
+		],
+		async execute(ctx) {
+			const mode = String(ctx.getStringOption("mode") || "").trim().toLowerCase();
+			if (!["embed", "quote"].includes(mode)) {
+				await ctx.reply("Reply mode must be `embed` or `quote`.");
+				return;
+			}
+			state.settings.ReplyMode = mode;
+			await ctx.reply(`Reply mode is set to \`${state.settings.ReplyMode}\`.`);
 		},
 	},
 	hidephonenumbers: {

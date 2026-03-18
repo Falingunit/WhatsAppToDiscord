@@ -6,6 +6,7 @@ import { sentMessages, settings } from "../src/state.js";
 test("Default settings include DownloadDir", () => {
 	assert.equal(settings.DownloadDir, "./downloads");
 	assert.equal(settings.DiscordEmbedsToWhatsApp, false);
+	assert.equal(settings.ReplyMode, "embed");
 	assert.equal(settings.redirectAnnouncementWebhooks, false);
 });
 

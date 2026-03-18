@@ -235,6 +235,11 @@ Toggle whether Discord embed content (text and supported media) is mirrored to W
 Usage: `/waembeds enabled:<true|false>`  
 Default: `false` (disabled).
 
+### `/replymode`
+Choose how WhatsApp reply previews appear on Discord.  
+Usage: `/replymode mode:<embed|quote>`  
+Default: `embed`.
+
 ### `/localdownloads`
 Control whether large WhatsApp attachments are downloaded locally when they exceed Discord’s upload limit.  
 Usage: `/localdownloads enabled:<true|false>`
